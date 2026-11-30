@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Literal
 
@@ -755,3 +756,168 @@ class AutoExposurePolicy:
         if observation.status == "too_dark":
             return "Camera lighting is insufficient; add or redirect light toward the ball"
         return "Camera view is overexposed; reduce or redirect light near the ball"
+
+
+# ---------------------------------------------------------------------------
+# Full exposure sweep
+#
+# The startup ladder is coarse (neighboring steps can differ by 2x) and refinement only probes a few
+# steps, so the best setting can fall between two steps. A sweep measures a much finer version of the
+# same ladder once, picks the best step, and the runtime saves it for later starts.
+
+# Each gap between two ladder steps is split into this many parts (2x becomes about 1.26x).
+SWEEP_SUBDIVISIONS = 3
+# Move this many fine steps brighter than the best good step, so a small lighting change does not
+# drop the saved setting below "good". Only taken while those steps are good too.
+SWEEP_MARGIN_STEPS = 1
+# Stop early after this many consecutive too_bright steps: brighter settings only get worse.
+SWEEP_STOP_AFTER_TOO_BRIGHT = 3
+SWEEP_GAIN_RESOLUTION = 0.05
+
+
+@dataclass(frozen=True)
+class SweepPoint:
+    """One measured sweep step."""
+
+    step: ExposureStep
+    observation: ExposureObservation
+
+
+@dataclass(frozen=True)
+class ExposureSweepResult:
+    """Outcome of one sweep.
+
+    status is "selected" (a good step was found), "best_effort" (only marginal steps were usable)
+    or "lighting_required" (nothing was usable, chosen is None).
+    """
+
+    status: Literal["selected", "best_effort", "lighting_required"]
+    chosen: SweepPoint | None
+    points: tuple[SweepPoint, ...]
+    message: str
+
+
+def fine_exposure_steps(
+    steps: Sequence[ExposureStep],
+    subdivisions: int = SWEEP_SUBDIVISIONS,
+) -> tuple[ExposureStep, ...]:
+    """Split every gap in the ladder into finer steps along the same exposure/gain tradeoff.
+
+    Exposure and gain are each interpolated geometrically between the two neighboring ladder steps,
+    so intermediate pairs keep the ladder's short-exposure / low-gain preference. Every original step
+    is kept and the result stays ordered by brightness.
+    """
+    if subdivisions < 1:
+        raise ValueError("subdivisions must be at least 1")
+    if not steps:
+        return ()
+    fine = [steps[0]]
+    for low, high in zip(steps, steps[1:]):
+        for part in range(1, subdivisions):
+            fraction = part / subdivisions
+            exposure_us = round(low.exposure_us * (high.exposure_us / low.exposure_us) ** fraction)
+            gain = low.gain * (high.gain / low.gain) ** fraction
+            gain = round(round(gain / SWEEP_GAIN_RESOLUTION) * SWEEP_GAIN_RESOLUTION, 2)
+            candidate = ExposureStep(exposure_us, gain)
+            if fine[-1].signal < candidate.signal < high.signal:
+                fine.append(candidate)
+        fine.append(high)
+    return tuple(fine)
+
+
+def measure_exposure_from_frames(frames: Sequence[np.ndarray]) -> ExposureObservation:
+    """Rate exposure on the per-pixel median of several frames.
+
+    The median removes flicker and single-frame noise that make one frame a poor judge between
+    two nearby settings, while the static ball and background stay intact.
+    """
+    if not len(frames):
+        return ExposureObservation(
+            sample_available=False,
+            status="unavailable",
+            recommendation="hold",
+            message="Waiting for a camera frame",
+        )
+    stack = np.asarray(frames)
+    if stack.ndim == 2:
+        return measure_exposure(stack)
+    return measure_exposure(np.rint(np.median(stack, axis=0)).astype(np.uint8))
+
+
+def select_sweep_setting(
+    points: Sequence[tuple[ExposureStep, ExposureObservation]],
+    *,
+    margin_steps: int = SWEEP_MARGIN_STEPS,
+) -> ExposureSweepResult:
+    """Pick the best step from sweep measurements ordered from dark to bright."""
+    if margin_steps < 0:
+        raise ValueError("margin_steps must not be negative")
+    measured = tuple(SweepPoint(step, observation) for step, observation in points)
+
+    def score(point: SweepPoint) -> float:
+        return exposure_quality_score(point.observation, point.step.exposure_us, point.step.gain)
+
+    good = [i for i, p in enumerate(measured) if p.observation.sample_available]
+    good = [i for i in good if measured[i].observation.status == "good"]
+    if good:
+        best = max(good, key=lambda i: score(measured[i]))
+        chosen = best
+        for offset in range(1, margin_steps + 1):
+            index = best + offset
+            if index < len(measured) and measured[index].observation.status == "good":
+                chosen = index
+            else:
+                break
+        point = measured[chosen]
+        return ExposureSweepResult(
+            "selected",
+            point,
+            measured,
+            f"Exposure sweep selected {point.step.exposure_us}us gain {point.step.gain:g}",
+        )
+
+    usable = [i for i, p in enumerate(measured) if p.observation.acceptable]
+    if usable:
+        best = max(usable, key=lambda i: score(measured[i]))
+        point = measured[best]
+        return ExposureSweepResult(
+            "best_effort",
+            point,
+            measured,
+            "Exposure sweep found no good setting; using "
+            f"{point.step.exposure_us}us gain {point.step.gain:g}",
+        )
+    return ExposureSweepResult(
+        "lighting_required",
+        None,
+        measured,
+        "Exposure sweep found no usable setting; add or redirect light toward the ball",
+    )
+
+
+def run_exposure_sweep(
+    steps: Sequence[ExposureStep],
+    measure: Callable[[ExposureStep], ExposureObservation],
+    *,
+    margin_steps: int = SWEEP_MARGIN_STEPS,
+    stop_after_too_bright: int = SWEEP_STOP_AFTER_TOO_BRIGHT,
+    on_progress: Callable[[int, int, ExposureStep], None] | None = None,
+) -> ExposureSweepResult:
+    """Measure steps from dark to bright and select the best one.
+
+    ``measure`` applies one step to the camera and returns its observation. The sweep stops early
+    once ``stop_after_too_bright`` consecutive steps are too bright.
+    """
+    if stop_after_too_bright < 1:
+        raise ValueError("stop_after_too_bright must be at least 1")
+    measured: list[tuple[ExposureStep, ExposureObservation]] = []
+    too_bright_run = 0
+    for done, step in enumerate(steps, start=1):
+        observation = measure(step)
+        measured.append((step, observation))
+        if on_progress is not None:
+            on_progress(done, len(steps), step)
+        too_bright_run = too_bright_run + 1 if observation.status == "too_bright" else 0
+        if too_bright_run >= stop_after_too_bright:
+            break
+    return select_sweep_setting(measured, margin_steps=margin_steps)

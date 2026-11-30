@@ -249,6 +249,31 @@ The last good setting is stored at:
 ~/.config/openflight/camera-exposure.json
 ```
 
+### Exposure sweep (find the best setting once, then reuse it)
+
+The startup ladder has coarse steps (neighbors can differ by 2x) and only probes a few
+neighbors, so the best setting can fall between two steps. To search properly, run a sweep
+once:
+
+```bash
+scripts/start-kiosk.sh --camera-capture-exposure-sweep ...
+```
+
+The sweep measures a ladder three times finer than the normal one (about 1.26x per step, 49
+steps, 15 seconds or less) along the same exposure/gain tradeoff. Each step is judged on the
+median of 8 new frames, which removes lamp flicker. It selects the shortest-exposure,
+lowest-gain step that rates **good**, then moves one fine step brighter as a safety margin
+while that step is also good. Do not hit shots while it runs. Camera analysis stays withheld
+until it finishes, and the Camera tab shows the sweep progress.
+
+A sweep that finds a **good** setting saves it with `"source": "sweep"`. After that, normal
+starts (without the flag) skip refinement: they apply the saved setting, check one frame, and
+lock it. If that check fails because the lighting changed, startup falls back to the normal
+ladder calibration and saves its result as `"source": "ladder"`. Re-run the flag whenever the
+lighting or the camera mounting changes. A sweep that only finds a marginal setting uses it for
+that session but does not save it. If it finds nothing usable the Camera tab reports
+**Lighting needed**, as before.
+
 If the available lighting cannot produce a usable image, OpenFlight does not
 stop the camera. Preview and raw frame capture continue, but camera-assisted
 horizontal launch, Club Path, and Attack Angle are withheld for that shot.

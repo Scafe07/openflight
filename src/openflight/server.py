@@ -1277,6 +1277,7 @@ def init_camera_capture(
     horizontal_offset_deg: float,
     use_gpio_trigger: bool,
     shot_analysis_enabled: bool = False,
+    exposure_sweep: bool = False,
 ) -> bool:
     """Initialize passive high-speed camera capture for offline alignment."""
     global camera_capture_runtime, camera_capture_config  # pylint: disable=global-statement
@@ -1303,6 +1304,7 @@ def init_camera_capture(
             auto_exposure_state_path=(
                 Path.home() / ".config" / "openflight" / "camera-exposure.json"
             ),
+            exposure_sweep_on_start=exposure_sweep,
         )
         camera_capture_runtime = CameraCaptureRuntime(
             output_dir=output_dir,
@@ -5015,6 +5017,15 @@ def main():
         help="Exposure seed used by the one-time startup calibration.",
     )
     parser.add_argument(
+        "--camera-capture-exposure-sweep",
+        action="store_true",
+        help=(
+            "Run a full fine-grained exposure sweep at startup (about 15 seconds), apply the best "
+            "setting, and save it. Later starts without this flag reuse the saved sweep result and "
+            "only check it, so remove the flag after the first run."
+        ),
+    )
+    parser.add_argument(
         "--camera-capture-gain",
         type=float,
         default=4.0,
@@ -5603,6 +5614,7 @@ def main():
             scaler_crop=camera_capture_scaler_crop,
             use_gpio_trigger=not args.iwr6843,
             shot_analysis_enabled=args.camera_shot_analysis,
+            exposure_sweep=args.camera_capture_exposure_sweep,
         ):
             print("Camera capture unavailable - running without high-speed camera capture")
             startup_status.skip("camera", "High-speed camera unavailable; continuing")

@@ -17,11 +17,17 @@ from typing import Callable, Literal
 import numpy as np
 
 from openflight.camera.auto_exposure import (
+    REFINE_MAX_STEPS,
     AutoExposureDecision,
     AutoExposurePolicy,
     ExposureObservation,
+    ExposureSweepResult,
+    exposure_steps_for_fps,
+    fine_exposure_steps,
     measure_exposure,
+    measure_exposure_from_frames,
     motion_blur_risk,
+    run_exposure_sweep,
 )
 from openflight.camera.triggered_buffer import (
     CameraFrame,
@@ -40,6 +46,12 @@ CameraCaptureStream = Literal["raw", "main-y"]
 RASPBERRY_PI_DIST_PACKAGES = Path("/usr/lib/python3/dist-packages")
 OV9281_VERTICAL_OFFSET_PATH = Path("/sys/module/ov9282/parameters/strip_y_offset")
 AUTO_EXPOSURE_STARTUP_SETTLE_S = 0.3
+# Exposure sweep: wait this long after each control change, then judge the median of this many
+# new frames (at 450 fps about 18 ms, longer than one 120 Hz lamp-flicker period).
+SWEEP_SETTLE_S = 0.15
+SWEEP_FRAMES = 8
+SWEEP_FRAME_TIMEOUT_S = 1.0
+SWEEP_CAPTURE_WAIT_S = 5.0
 
 
 def vertical_crop_limits(width: int, height: int) -> dict[str, int] | None:
@@ -70,6 +82,9 @@ class CameraCaptureSettings:
     match_tolerance_s: float = 0.75
     auto_exposure: bool = True
     auto_exposure_state_path: Path | None = None
+    # Run a full fine-grained exposure sweep at startup instead of the coarse ladder, and save the
+    # result. Later starts that do not set this reuse the saved sweep and only check it.
+    exposure_sweep_on_start: bool = False
 
     @property
     def pre_frames(self) -> int:
@@ -156,6 +171,11 @@ class CameraCaptureRuntime:
             else None
         )
         self._last_persisted_controls: tuple[int, float] | None = None
+        self._last_persisted_source: str | None = None
+        self._saved_exposure_source: str | None = None
+        self._sweep_settle_s = SWEEP_SETTLE_S
+        self._sweep_frames = SWEEP_FRAMES
+        self._sweep_frame_timeout_s = SWEEP_FRAME_TIMEOUT_S
         self._restore_auto_exposure_controls()
         self._camera = None
         self._button = None
@@ -171,7 +191,17 @@ class CameraCaptureRuntime:
         self._camera_control_lock = threading.Lock()
         self._trigger_exposure_lock = threading.Lock()
         self._reconfigure_lock = threading.Lock()
-        self._auto_exposure_policy = AutoExposurePolicy(fps=self.settings.fps)
+        # A saved sweep result was already refined, so startup only verifies it (the first
+        # acceptable frame locks) and falls back to the ladder if the lighting has changed.
+        self._auto_exposure_policy = AutoExposurePolicy(
+            fps=self.settings.fps,
+            refine_max_steps=(
+                0
+                if self._saved_exposure_source == "sweep"
+                and not self.settings.exposure_sweep_on_start
+                else REFINE_MAX_STEPS
+            ),
+        )
         self._auto_exposure_stop = threading.Event()
         self._auto_exposure_lock = threading.Lock()
         self._auto_exposure_decision = AutoExposureDecision(
@@ -545,7 +575,117 @@ class CameraCaptureRuntime:
         """Calibrate once before arming shot capture, then lock the controls."""
         self._auto_exposure_policy.reset()
         self._auto_exposure_stop.clear()
+        if self.settings.exposure_sweep_on_start:
+            try:
+                self._run_exposure_sweep()
+                return
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.warning(
+                    "[CAMERA] Exposure sweep failed; using ladder calibration", exc_info=True
+                )
         self._auto_exposure_loop()
+
+    def _wait_for_capture_idle(self) -> None:
+        """Let an in-progress shot capture finish before touching the camera controls."""
+        deadline = time.monotonic() + SWEEP_CAPTURE_WAIT_S
+        while self._ring.capture_busy and time.monotonic() < deadline:
+            if self._auto_exposure_stop.wait(0.02):
+                raise RuntimeError("exposure sweep stopped")
+
+    def _collect_sweep_frames(self, count: int) -> list[np.ndarray]:
+        """Gather up to ``count`` distinct new frames from the ring (fewer after a timeout)."""
+        frames: list[np.ndarray] = []
+        last_timestamp: int | None = None
+        deadline = time.monotonic() + self._sweep_frame_timeout_s
+        while len(frames) < count and time.monotonic() < deadline:
+            frame = self._ring.latest_frame
+            if frame is not None and frame.host_timestamp_ns != last_timestamp:
+                frames.append(frame.image)
+                last_timestamp = frame.host_timestamp_ns
+            else:
+                time.sleep(0.001)
+        return frames
+
+    def _set_sweep_decision(self, decision: AutoExposureDecision) -> None:
+        checked_at = time.time()
+        with self._auto_exposure_lock:
+            self._auto_exposure_decision = decision
+            self._auto_exposure_capture_deferred = False
+            self._auto_exposure_last_check_epoch = checked_at
+            self._auto_exposure_last_adjustment_epoch = checked_at
+
+    def _run_exposure_sweep(self) -> None:
+        """Measure a fine-grained ladder once, apply the best step, and save a good result."""
+        steps = fine_exposure_steps(exposure_steps_for_fps(self.settings.fps))
+        unavailable = ExposureObservation(
+            sample_available=False,
+            status="unavailable",
+            recommendation="hold",
+            message="Waiting for a camera frame",
+        )
+
+        def sweep_decision(message: str, observation: ExposureObservation, exposure_us: int):
+            return AutoExposureDecision(
+                status="adjusting",
+                analysis_eligible=False,
+                message=message,
+                observation=observation,
+                motion_blur_risk=motion_blur_risk(exposure_us),
+            )
+
+        def measure(step) -> ExposureObservation:
+            self._wait_for_capture_idle()
+            with self._trigger_exposure_lock:
+                self.update_image_controls(exposure_us=step.exposure_us, gain=step.gain)
+            if self._auto_exposure_stop.wait(self._sweep_settle_s):
+                raise RuntimeError("exposure sweep stopped")
+            return measure_exposure_from_frames(self._collect_sweep_frames(self._sweep_frames))
+
+        def progress(done: int, total: int, step) -> None:
+            self._set_sweep_decision(
+                sweep_decision(f"Exposure sweep {done}/{total}", unavailable, step.exposure_us)
+            )
+
+        logger.info("[CAMERA] Exposure sweep starting (%d steps)", len(steps))
+        self._set_sweep_decision(sweep_decision("Exposure sweep starting", unavailable, 0))
+        result = run_exposure_sweep(steps, measure, on_progress=progress)
+        self._finish_exposure_sweep(result, unavailable)
+
+    def _finish_exposure_sweep(
+        self,
+        result: ExposureSweepResult,
+        unavailable: ExposureObservation,
+    ) -> None:
+        """Apply the sweep's choice, publish the resulting decision, and save a good result."""
+        if result.chosen is not None:
+            step = result.chosen.step
+            with self._trigger_exposure_lock:
+                self.update_image_controls(exposure_us=step.exposure_us, gain=step.gain)
+            decision = AutoExposureDecision(
+                status="ready",
+                analysis_eligible=True,
+                message=result.message,
+                observation=result.chosen.observation,
+                motion_blur_risk=motion_blur_risk(step.exposure_us),
+            )
+            if result.status == "selected":
+                self._persist_auto_exposure_controls("sweep")
+        else:
+            decision = AutoExposureDecision(
+                status="lighting_required",
+                analysis_eligible=False,
+                message=result.message,
+                observation=result.points[-1].observation if result.points else unavailable,
+                motion_blur_risk=motion_blur_risk(self.settings.exposure_us),
+            )
+            logger.warning("[CAMERA] %s", result.message)
+        self._set_sweep_decision(decision)
+        logger.info(
+            "[CAMERA] Exposure sweep done: %s (%dus gain %.2f)",
+            result.status,
+            self.settings.exposure_us,
+            self.settings.gain,
+        )
 
     def _auto_exposure_loop(self) -> None:
         """Converge startup controls and return without steady-state monitoring."""
@@ -611,7 +751,7 @@ class CameraCaptureRuntime:
                 if decision.should_apply:
                     self._auto_exposure_last_adjustment_epoch = checked_at
         if decision.status == "ready" and observation.status == "good":
-            self._persist_auto_exposure_controls()
+            self._persist_auto_exposure_controls("ladder")
         return decision
 
     def _restore_auto_exposure_controls(self) -> None:
@@ -637,6 +777,9 @@ class CameraCaptureRuntime:
                     gain=gain,
                 )
                 self._last_persisted_controls = (exposure_us, gain)
+                source = saved.get("source")
+                self._last_persisted_source = source if isinstance(source, str) else None
+                self._saved_exposure_source = self._last_persisted_source
                 logger.info(
                     "[CAMERA] Restored auto exposure seed: %dus gain %.1f",
                     exposure_us,
@@ -645,14 +788,23 @@ class CameraCaptureRuntime:
         except (KeyError, TypeError, ValueError, OSError, json.JSONDecodeError):
             logger.warning("[CAMERA] Ignoring invalid auto exposure state: %s", path)
 
-    def _persist_auto_exposure_controls(self) -> None:
-        """Atomically remember a validated setting without delaying capture."""
+    def _persist_auto_exposure_controls(self, source: str = "ladder") -> None:
+        """Atomically remember a validated setting without delaying capture.
+
+        ``source`` is "sweep" for a full sweep result (reused as-is at the next startup) or
+        "ladder" for a startup-calibration result (reused only as a seed). Re-confirming the same
+        controls never downgrades a saved sweep result.
+        """
         path = self._auto_exposure_state_path
         controls = (self.settings.exposure_us, self.settings.gain)
-        if path is None or controls == self._last_persisted_controls:
+        if path is None or (
+            controls == self._last_persisted_controls
+            and (source == self._last_persisted_source or self._last_persisted_source == "sweep")
+        ):
             return
         payload = {
             "version": 1,
+            "source": source,
             "width": self.settings.width,
             "height": self.settings.height,
             "fps": self.settings.fps,
@@ -665,6 +817,7 @@ class CameraCaptureRuntime:
             temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
             temporary.replace(path)
             self._last_persisted_controls = controls
+            self._last_persisted_source = source
         except OSError:
             logger.warning("[CAMERA] Could not persist auto exposure state", exc_info=True)
 
