@@ -148,7 +148,7 @@ Optional rolling-buffer capture and replay. See [camera setup](../camera/README.
 | `--camera-capture-post-ms` | float; default `50` | Milliseconds retained after the trigger |
 | `--camera-capture-exposure-us` | int; default `1000` | Exposure seed for startup calibration |
 | `--camera-capture-gain` | float; default `4.0` | Analogue-gain seed for startup calibration |
-| `--camera-capture-exposure-sweep` | flag | Run a full fine-grained exposure sweep at startup and save the best setting; later starts without the flag reuse it. See [exposure sweep](../camera/README.md#exposure-sweep-find-the-best-setting-once-then-reuse-it) |
+| `--camera-capture-exposure-sweep` / `--no-camera-capture-exposure-sweep` | flag | Run a full fine-grained exposure sweep at every startup and save the best setting (default: on). Pass the `--no-` form to skip it and reuse the saved setting. See [exposure sweep](../camera/README.md#exposure-sweep-find-the-best-setting-once-then-reuse-it) |
 | `--camera-capture-mount-height-m` | float; default `0.20955` | Camera optical-center height above the hitting surface |
 | `--camera-capture-horizontal-offset-deg` | float; default `0` | Target-line correction added to horizontal launch angles |
 | `--camera-capture-lateral-offset-m` | float; default `0` | Camera position relative to radar center; positive is target-right |

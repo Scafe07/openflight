@@ -252,11 +252,12 @@ The last good setting is stored at:
 ### Exposure sweep (find the best setting once, then reuse it)
 
 The startup ladder has coarse steps (neighbors can differ by 2x) and only probes a few
-neighbors, so the best setting can fall between two steps. To search properly, run a sweep
-once:
+neighbors, so the best setting can fall between two steps. To search properly, OpenFlight runs
+a sweep at every camera startup. It is on by default; to skip it and reuse the last saved
+setting instead (with the coarse ladder as a fallback), start with:
 
 ```bash
-scripts/start-kiosk.sh --camera-capture-exposure-sweep ...
+scripts/start-kiosk.sh --no-camera-capture-exposure-sweep ...
 ```
 
 The sweep measures a ladder three times finer than the normal one (about 1.26x per step, 49
@@ -266,11 +267,11 @@ lowest-gain step that rates **good**, then moves one fine step brighter as a saf
 while that step is also good. Do not hit shots while it runs. Camera analysis stays withheld
 until it finishes, and the Camera tab shows the sweep progress.
 
-A sweep that finds a **good** setting saves it with `"source": "sweep"`. After that, normal
-starts (without the flag) skip refinement: they apply the saved setting, check one frame, and
+A sweep that finds a **good** setting saves it with `"source": "sweep"`. Starts with
+`--no-camera-capture-exposure-sweep` skip refinement: they apply the saved setting, check one frame, and
 lock it. If that check fails because the lighting changed, startup falls back to the normal
-ladder calibration and saves its result as `"source": "ladder"`. Re-run the flag whenever the
-lighting or the camera mounting changes. A sweep that only finds a marginal setting uses it for
+ladder calibration and saves its result as `"source": "ladder"`. Leave the sweep on (the
+default) so each start matches the current lighting and camera mounting. A sweep that only finds a marginal setting uses it for
 that session but does not save it. If it finds nothing usable the Camera tab reports
 **Lighting needed**, as before.
 

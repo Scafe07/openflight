@@ -402,10 +402,10 @@ uv run "${UV_RUN_ARGS[@]}" "${SERVER_CMD[@]}" &
 SERVER_PID=$!
 
 log "Waiting for server to start..."
-# Wait 15 s (30 x 0.5 s) for the server to answer. The exposure sweep runs during startup and adds
-# roughly 10 s, so wait much longer for that one-off run instead of killing a healthy startup.
+# Wait 15 s (30 x 0.5 s) for the server to answer. The camera's startup exposure sweep is on by
+# default and adds roughly 10 s, so wait much longer unless it is opted out.
 SERVER_WAIT_ITERATIONS=30
-if has_server_arg --camera-capture-exposure-sweep; then
+if has_server_arg --camera-capture && ! has_server_arg --no-camera-capture-exposure-sweep; then
     SERVER_WAIT_ITERATIONS=120
 fi
 for _ in $(seq 1 "$SERVER_WAIT_ITERATIONS"); do

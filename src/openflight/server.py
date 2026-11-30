@@ -1277,7 +1277,7 @@ def init_camera_capture(
     horizontal_offset_deg: float,
     use_gpio_trigger: bool,
     shot_analysis_enabled: bool = False,
-    exposure_sweep: bool = False,
+    exposure_sweep: bool = True,
 ) -> bool:
     """Initialize passive high-speed camera capture for offline alignment."""
     global camera_capture_runtime, camera_capture_config  # pylint: disable=global-statement
@@ -5018,11 +5018,13 @@ def main():
     )
     parser.add_argument(
         "--camera-capture-exposure-sweep",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
-            "Run a full fine-grained exposure sweep at startup (about 15 seconds), apply the best "
-            "setting, and save it. Later starts without this flag reuse the saved sweep result and "
-            "only check it, so remove the flag after the first run."
+            "Run a full fine-grained exposure sweep at every startup (about 10 seconds), apply "
+            "the best setting, and save it. On by default; pass "
+            "--no-camera-capture-exposure-sweep to skip it and reuse the saved setting, with the "
+            "coarse ladder as a fallback."
         ),
     )
     parser.add_argument(
