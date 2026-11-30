@@ -776,3 +776,27 @@ def test_startup_failure_prints_the_recovery_hint_to_the_terminal():
     ]
 
     assert re.search(r'error ".*\$recovery"', failure_fn), failure_fn
+
+
+def test_exposure_sweep_flag_passes_through_to_the_server():
+    arguments = ["--camera-capture", "--camera-capture-exposure-sweep"]
+
+    assert _dry_run(*arguments) == ["openflight-server", "--web-port", "8080", *arguments]
+
+
+def test_server_wait_is_longer_when_the_exposure_sweep_runs():
+    """The startup sweep adds about 10 s, which must not trip the 15 s server-ready timeout."""
+    script = _script()
+
+    default = int(re.search(r"^SERVER_WAIT_ITERATIONS=(\d+)$", script, re.MULTILINE).group(1))
+    sweep = re.search(
+        r"has_server_arg --camera-capture-exposure-sweep; then\s+"
+        r"SERVER_WAIT_ITERATIONS=(\d+)",
+        script,
+    )
+
+    assert default == 30
+    assert sweep is not None, "sweep startup must extend the server wait"
+    assert int(sweep.group(1)) >= 120
+    assert 'seq 1 "$SERVER_WAIT_ITERATIONS"' in script
+    assert "for _ in {1..30}" not in script

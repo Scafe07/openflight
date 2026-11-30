@@ -402,7 +402,13 @@ uv run "${UV_RUN_ARGS[@]}" "${SERVER_CMD[@]}" &
 SERVER_PID=$!
 
 log "Waiting for server to start..."
-for _ in {1..30}; do
+# Wait 15 s (30 x 0.5 s) for the server to answer. The exposure sweep runs during startup and adds
+# roughly 10 s, so wait much longer for that one-off run instead of killing a healthy startup.
+SERVER_WAIT_ITERATIONS=30
+if has_server_arg --camera-capture-exposure-sweep; then
+    SERVER_WAIT_ITERATIONS=120
+fi
+for _ in $(seq 1 "$SERVER_WAIT_ITERATIONS"); do
     curl -fsS "http://$HOST:$WEB_PORT" >/dev/null 2>&1 && break
     kill -0 "$SERVER_PID" 2>/dev/null || break
     sleep 0.5
