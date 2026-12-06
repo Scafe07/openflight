@@ -773,6 +773,15 @@ SWEEP_MARGIN_STEPS = 1
 # Stop early after this many consecutive too_bright steps: brighter settings only get worse.
 SWEEP_STOP_AFTER_TOO_BRIGHT = 3
 SWEEP_GAIN_RESOLUTION = 0.05
+# Extra, brighter steps only the sweep tries (the startup ladder is unchanged). Exposure past the
+# ladder's 1250us at the same gain 20, each about 1.2x brighter. They only matter in dim rooms: the
+# sweep still prefers the shortest exposure that rates "good", and only a frame period that fits
+# the exposure (exposure_steps_for_fps) allows them.
+SWEEP_EXTENSION_STEPS = (
+    ExposureStep(1500, 20.0),
+    ExposureStep(1750, 20.0),
+    ExposureStep(2000, 20.0),
+)
 
 
 @dataclass(frozen=True)
@@ -823,6 +832,18 @@ def fine_exposure_steps(
                 fine.append(candidate)
         fine.append(high)
     return tuple(fine)
+
+
+def sweep_steps_for_fps(fps: float) -> tuple[ExposureStep, ...]:
+    """Fine ladder steps plus the sweep-only dim-room extension that fit the frame period."""
+    frame_period_us = round(1_000_000 / fps)
+    fine = fine_exposure_steps(exposure_steps_for_fps(fps))
+    extension = tuple(
+        step
+        for step in SWEEP_EXTENSION_STEPS
+        if step.exposure_us < frame_period_us and step.signal > fine[-1].signal
+    )
+    return (*fine, *extension)
 
 
 def measure_exposure_from_frames(frames: Sequence[np.ndarray]) -> ExposureObservation:

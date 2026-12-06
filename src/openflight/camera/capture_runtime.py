@@ -22,12 +22,11 @@ from openflight.camera.auto_exposure import (
     AutoExposurePolicy,
     ExposureObservation,
     ExposureSweepResult,
-    exposure_steps_for_fps,
-    fine_exposure_steps,
     measure_exposure,
     measure_exposure_from_frames,
     motion_blur_risk,
     run_exposure_sweep,
+    sweep_steps_for_fps,
 )
 from openflight.camera.triggered_buffer import (
     CameraFrame,
@@ -616,7 +615,7 @@ class CameraCaptureRuntime:
 
     def _run_exposure_sweep(self) -> None:
         """Measure a fine-grained ladder once, apply the best step, and save a good result."""
-        steps = fine_exposure_steps(exposure_steps_for_fps(self.settings.fps))
+        steps = sweep_steps_for_fps(self.settings.fps)
         unavailable = ExposureObservation(
             sample_available=False,
             status="unavailable",

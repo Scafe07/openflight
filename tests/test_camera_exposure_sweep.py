@@ -13,6 +13,7 @@ from openflight.camera.auto_exposure import (
     measure_exposure_from_frames,
     run_exposure_sweep,
     select_sweep_setting,
+    sweep_steps_for_fps,
 )
 
 
@@ -306,3 +307,29 @@ def test_sweep_propagates_a_measurement_failure():
 
     with pytest.raises(RuntimeError, match="camera went away"):
         run_exposure_sweep(steps, measure)
+
+
+# --- sweep_steps_for_fps ----------------------------------------------------------------
+
+
+def test_sweep_steps_extend_past_the_ladder_for_dim_rooms():
+    steps = sweep_steps_for_fps(450.0)
+    ladder_top = exposure_steps_for_fps(450.0)[-1]
+
+    assert steps[-1].exposure_us == 2000
+    assert steps[-1].signal > ladder_top.signal
+    assert all(later.signal > earlier.signal for earlier, later in zip(steps, steps[1:]))
+    assert max(b.signal / a.signal for a, b in zip(steps, steps[1:])) <= 1.35
+
+
+def test_sweep_steps_never_exceed_the_frame_period():
+    steps = sweep_steps_for_fps(450.0)  # frame period 2222us
+
+    assert all(step.exposure_us < 2222 for step in steps)
+    shorter = sweep_steps_for_fps(600.0)  # frame period 1667us
+    assert all(step.exposure_us < 1667 for step in shorter)
+    assert shorter[-1].exposure_us == 1500
+
+
+def test_sweep_steps_leave_the_startup_ladder_untouched():
+    assert max(step.exposure_us for step in EXPOSURE_STEPS) == 1250

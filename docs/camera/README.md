@@ -261,7 +261,8 @@ scripts/start-kiosk.sh --no-camera-capture-exposure-sweep ...
 ```
 
 The sweep measures a ladder three times finer than the normal one (about 1.26x per step, 49
-steps, 15 seconds or less) along the same exposure/gain tradeoff. Each step is judged on the
+steps, 15 seconds or less) along the same exposure/gain tradeoff, then three longer
+exposures (1500, 1750, 2000 us at gain 20, as far as the frame period allows) for dim rooms. Each step is judged on the
 median of 8 new frames, which removes lamp flicker. It selects the shortest-exposure,
 lowest-gain step that rates **good**, then moves one fine step brighter as a safety margin
 while that step is also good. Do not hit shots while it runs. Camera analysis stays withheld
