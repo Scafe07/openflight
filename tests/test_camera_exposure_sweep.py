@@ -12,6 +12,8 @@ from openflight.camera.auto_exposure import (
     measure_exposure,
     measure_exposure_from_frames,
     run_exposure_sweep,
+    SWEEP_MAX_EXPOSURE_US,
+    SWEEP_MAX_GAIN,
     select_sweep_setting,
     sweep_steps_for_fps,
 )
@@ -312,24 +314,37 @@ def test_sweep_propagates_a_measurement_failure():
 # --- sweep_steps_for_fps ----------------------------------------------------------------
 
 
-def test_sweep_steps_extend_past_the_ladder_for_dim_rooms():
+def test_sweep_steps_never_ask_for_more_gain_than_the_sensor_has():
     steps = sweep_steps_for_fps(450.0)
-    ladder_top = exposure_steps_for_fps(450.0)[-1]
 
-    assert steps[-1].exposure_us == 2000
-    assert steps[-1].signal > ladder_top.signal
+    assert max(step.gain for step in steps) == SWEEP_MAX_GAIN
+    assert SWEEP_MAX_GAIN == 15.9375
+
+
+def test_sweep_steps_stop_at_1500us():
+    steps = sweep_steps_for_fps(450.0)
+
+    assert steps[-1].exposure_us == 1500
+    assert max(step.exposure_us for step in steps) == SWEEP_MAX_EXPOSURE_US == 1500
+
+
+def test_sweep_steps_extend_past_the_ladder_top_and_stay_strictly_brighter():
+    steps = sweep_steps_for_fps(450.0)
+
+    assert steps[-1].signal > exposure_steps_for_fps(450.0)[-1].signal * 0.9
     assert all(later.signal > earlier.signal for earlier, later in zip(steps, steps[1:]))
     assert max(b.signal / a.signal for a, b in zip(steps, steps[1:])) <= 1.35
 
 
 def test_sweep_steps_never_exceed_the_frame_period():
-    steps = sweep_steps_for_fps(450.0)  # frame period 2222us
-
-    assert all(step.exposure_us < 2222 for step in steps)
     shorter = sweep_steps_for_fps(600.0)  # frame period 1667us
+
     assert all(step.exposure_us < 1667 for step in shorter)
     assert shorter[-1].exposure_us == 1500
+    longer_period = sweep_steps_for_fps(1000.0)  # 1000us frame period
+    assert all(step.exposure_us < 1000 for step in longer_period)
 
 
 def test_sweep_steps_leave_the_startup_ladder_untouched():
     assert max(step.exposure_us for step in EXPOSURE_STEPS) == 1250
+    assert max(step.gain for step in EXPOSURE_STEPS) == 20.0

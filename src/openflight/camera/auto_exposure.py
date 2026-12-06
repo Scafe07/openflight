@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Literal
 
 import numpy as np
@@ -773,15 +773,15 @@ SWEEP_MARGIN_STEPS = 1
 # Stop early after this many consecutive too_bright steps: brighter settings only get worse.
 SWEEP_STOP_AFTER_TOO_BRIGHT = 3
 SWEEP_GAIN_RESOLUTION = 0.05
-# Extra, brighter steps only the sweep tries (the startup ladder is unchanged). Exposure past the
-# ladder's 1250us at the same gain 20, each about 1.2x brighter. They only matter in dim rooms: the
-# sweep still prefers the shortest exposure that rates "good", and only a frame period that fits
-# the exposure (exposure_steps_for_fps) allows them.
-SWEEP_EXTENSION_STEPS = (
-    ExposureStep(1500, 20.0),
-    ExposureStep(1750, 20.0),
-    ExposureStep(2000, 20.0),
-)
+# The OV9281 cannot go past an analogue gain of about 15.94: the camera reports 15.9375 in every
+# frame even when 18 or 20 is requested. The sweep therefore never asks for more, so its steps
+# differ only by what the sensor really does. It also stops at SWEEP_MAX_EXPOSURE_US because a
+# longer exposure smears the ball and club too much to track.
+SWEEP_MAX_GAIN = 15.9375
+SWEEP_MAX_EXPOSURE_US = 1500
+# A brighter step only the sweep tries (the startup ladder is unchanged): past the ladder's 1250us,
+# for dim rooms. The sweep still prefers the shortest exposure that rates "good".
+SWEEP_EXTENSION_STEPS = (ExposureStep(SWEEP_MAX_EXPOSURE_US, SWEEP_MAX_GAIN),)
 
 
 @dataclass(frozen=True)
@@ -835,15 +835,22 @@ def fine_exposure_steps(
 
 
 def sweep_steps_for_fps(fps: float) -> tuple[ExposureStep, ...]:
-    """Fine ladder steps plus the sweep-only dim-room extension that fit the frame period."""
+    """Fine ladder steps plus the dim-room extension, limited to what the sensor can really do.
+
+    Gain is capped at SWEEP_MAX_GAIN and exposure at SWEEP_MAX_EXPOSURE_US (and the frame
+    period). A step whose capped gain makes it no brighter than the one before it is dropped.
+    """
     frame_period_us = round(1_000_000 / fps)
-    fine = fine_exposure_steps(exposure_steps_for_fps(fps))
-    extension = tuple(
-        step
-        for step in SWEEP_EXTENSION_STEPS
-        if step.exposure_us < frame_period_us and step.signal > fine[-1].signal
-    )
-    return (*fine, *extension)
+    candidates = (*fine_exposure_steps(exposure_steps_for_fps(fps)), *SWEEP_EXTENSION_STEPS)
+    steps: list[ExposureStep] = []
+    for step in candidates:
+        if step.exposure_us > SWEEP_MAX_EXPOSURE_US or step.exposure_us >= frame_period_us:
+            continue
+        step = replace(step, gain=min(step.gain, SWEEP_MAX_GAIN))
+        if steps and step.signal <= steps[-1].signal:
+            continue
+        steps.append(step)
+    return tuple(steps)
 
 
 def measure_exposure_from_frames(frames: Sequence[np.ndarray]) -> ExposureObservation:
